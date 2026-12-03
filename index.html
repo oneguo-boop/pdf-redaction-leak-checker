@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PDF Redaction Leak Checker — Offline Forensic Audit (MIT)</title>
+<meta name="description" content="Zero-dependency MIT browser utility to verify whether a redacted PDF still leaks hidden text, PDF hex strings, metadata, or multiple %%EOF incremental revisions.">
+<style>
+  :root{--bg:#F6F3EC;--card:#FFFDF8;--ink:#111917;--muted:#52605C;--line:#DFDAD0;--brass:#8A6518}
+  *{box-sizing:border-box}
+  body{margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:var(--bg);color:var(--ink);line-height:1.55;padding:32px 18px}
+  .wrap{max-width:860px;margin:0 auto}
+  h1{font-size:32px;letter-spacing:-.02em;margin:8px 0 10px}
+  .eyebrow{font-size:12px;font-weight:800;text-transform:uppercase;letter-spacing:.08em;color:var(--brass)}
+  .lede{color:var(--muted);font-size:16px;margin:0 0 18px}
+  .btn{display:inline-block;padding:10px 16px;border-radius:10px;font-weight:700;font-size:14px;text-decoration:none;cursor:pointer;border:1px solid var(--line);background:#FFF;color:var(--ink)}
+  .btn-brass{background:var(--brass);color:#FFF;border-color:var(--brass)}
+  .row{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:20px}
+  .shell{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:22px;box-shadow:0 10px 28px rgba(17,25,23,.06)}
+  .drop{display:block;border:2px dashed #C7BFB0;border-radius:12px;padding:26px;text-align:center;background:#FAF7F1;cursor:pointer}
+  .drop input{display:none}
+  .terms{margin-top:14px}
+  .terms label{display:block;font-size:13.5px;font-weight:700;margin-bottom:6px}
+  .terms input{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:10px;font-size:14px}
+  .verdict{margin-top:18px;border-radius:12px;padding:18px;display:none}
+  .verdict.fail{display:block;background:#FFF4F4;border:1.5px solid #E8A6A1}
+  .verdict.warn{display:block;background:#FFFBF0;border:1.5px solid #E3C27A}
+  .verdict.pass{display:block;background:#EFFAF4;border:1.5px solid #8CD5B0}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-top:14px}
+  .box{background:#FFF;border:1px solid #E5E0D6;border-radius:9px;padding:10px 12px}
+  .box .k{font-size:11px;text-transform:uppercase;color:var(--muted);font-weight:700}
+  .box .v{font-size:20px;font-weight:800;margin-top:3px}
+  .bad{color:#B42318}.ok{color:#146348}
+  pre{background:#10191D;color:#E6EFEA;padding:12px;border-radius:10px;overflow:auto;max-height:170px;font-size:12px}
+  .foot{margin-top:24px;font-size:13.5px;color:var(--muted)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="eyebrow">MIT Open Source · 100% Client-Side · Zero Uploads</div>
+  <h1>PDF Redaction Leak Checker</h1>
+  <p class="lede">Audit any redacted PDF locally for hidden text under black boxes, ASCII / PDF hex / UTF-16BE byte leaks in <code>FlateDecode</code> streams, unscrubbed metadata, and multiple <code>%%EOF</code> incremental revisions.</p>
+  <div class="row">
+    <button type="button" class="btn btn-brass" id="btnSample">Test Built-In Leaking PDF</button>
+    <a class="btn" href="https://lukaslabs.top/veilpress/app">Fix Permanently Offline (VeilPress) &rarr;</a>
+    <a class="btn" href="https://github.com/oneguo-boop/pdf-redaction-leak-checker">GitHub &amp; Python CLI</a>
+  </div>
+  <div class="shell">
+    <label class="drop" id="drop" for="file"><input type="file" id="file" accept=".pdf,application/pdf"><strong>Drop a redacted .pdf here or click to select</strong><div style="font-size:13px;color:var(--muted);margin-top:5px">Runs 100% in browser RAM — disconnect Wi-Fi to verify zero uploads.</div></label>
+    <div class="terms">
+      <label for="terms">Optional redacted strings to grep (comma-separated, never leaves browser)</label>
+      <input type="text" id="terms" placeholder="e.g. 123-45-6789, Marcus Vance">
+    </div>
+    <div class="verdict" id="verdict">
+      <h3 id="vTitle" style="margin:0 0 6px"></h3>
+      <div id="vSub" style="font-size:14px"></div>
+      <div class="grid" id="vGrid"></div>
+      <ul id="vList" style="margin:14px 0 0;padding-left:20px;font-size:14px"></ul>
+      <pre id="vPre" style="display:none;margin-top:12px"></pre>
+    </div>
+  </div>
+  <p class="foot">MIT License · Maintained by <a href="https://lukaslabs.top/veilpress">Lukas Labs</a> · Canonical web edition: <a href="https://lukaslabs.top/tools/pdf-redaction-checker">lukaslabs.top/tools/pdf-redaction-checker</a></p>
+</div>
+<script>
+(() => {
+  const fileEl = document.getElementById('file'), termsEl = document.getElementById('terms'), btnSample = document.getElementById('btnSample');
+  const verdict = document.getElementById('verdict'), vTitle = document.getElementById('vTitle'), vSub = document.getElementById('vSub'), vGrid = document.getElementById('vGrid'), vList = document.getElementById('vList'), vPre = document.getElementById('vPre');
+  let lastBytes = null, lastName = '';
+  const toLatin1 = u8 => { let s=''; for (let i=0;i<u8.length;i+=0x8000) s+=String.fromCharCode(...u8.subarray(i,i+0x8000)); return s; };
+  const toHex = s => [...s].map(c => (c.charCodeAt(0)&255).toString(16).padStart(2,'0')).join('');
+  const toU16 = s => [...s].map(c => c.charCodeAt(0).toString(16).padStart(4,'0')).join('');
+  const esc = s => s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  async function inflate(u8){ if (typeof DecompressionStream==='undefined') return null; for(const f of ['deflate','deflate-raw']){ try{ const d=new DecompressionStream(f),w=d.writable.getWriter(); w.write(u8); w.close(); return new Uint8Array(await new Response(d.readable).arrayBuffer()); }catch(_){} } return null; }
+  const decLit = s => s.replace(/\\([nrtbf()\\]|[0-7]{1,3})/g, (_,g)=>g==='n'?'\n':g==='r'?'\r':g==='t'?'\t':/^[0-7]+$/.test(g)?String.fromCharCode(parseInt(g,8)):g);
+  const decHex = h => { const c=h.replace(/\s+/g,''); if(c.length<2)return ''; if(c.toLowerCase().startsWith('feff')){let o='';for(let i=4;i+3<c.length;i+=4)o+=String.fromCharCode(parseInt(c.slice(i,i+4),16));return o;} let o='';for(let i=0;i+1<c.length;i+=2){const k=parseInt(c.slice(i,i+2),16);if(k>=32&&k<=126)o+=String.fromCharCode(k);}return o; };
+  function extractText(corpus){ const p=[]; let m; const r1=/\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj/g; while((m=r1.exec(corpus))!==null){const d=decLit(m[1]).trim();if(d)p.push(d);} const r2=/\[([^\]]{1,4000})\]\s*TJ/g; while((m=r2.exec(corpus))!==null){let l='';const ri=/\(([^()\\]*(?:\\.[^()\\]*)*)\)|<([0-9A-Fa-f\s]{2,})>/g;let im;while((im=ri.exec(m[1]))!==null)l+=im[1]!==undefined?decLit(im[1]):decHex(im[2]);if(l.trim())p.push(l.trim());} const r3=/<([0-9A-Fa-f\s]{4,})>\s*Tj/g; while((m=r3.exec(corpus))!==null){const d=decHex(m[1]).trim();if(d)p.push(d);} return p.join('\n'); }
+  async function audit(bytes, name){
+    lastBytes=bytes; lastName=name;
+    const raw=toLatin1(bytes); if(!raw.slice(0,1024).includes('%PDF-')) return;
+    const rev=(raw.match(/%%EOF\b/g)||[]).length;
+    const streams=[raw]; let infN=0; const sr=/stream\r?\n/g; let sm;
+    while((sm=sr.exec(raw))!==null){ const st=sm.index+sm[0].length, en=raw.indexOf('endstream',st); if(en===-1||en<=st)break; if(en-st>=2&&en-st<=4e6&&bytes[st]===0x78){ const r=await inflate(bytes.subarray(st,en)); if(r){infN++;streams.push(toLatin1(r));} } sr.lastIndex=en+9; }
+    const corpus=streams.join('\n'), lower=corpus.toLowerCase(), txt=extractText(corpus), chars=txt.replace(/\s+/g,'').length;
+    const metas=[['/Author',/\/Author\s*(\([^)]+\)|<[0-9A-Fa-f\s]+>)/],['/Title',/\/Title\s*(\([^)]+\)|<[0-9A-Fa-f\s]+>)/],['/Creator',/\/Creator\s*(\([^)]+\)|<[0-9A-Fa-f\s]+>)/],['/Metadata (XMP)',/\/Metadata\s+\d+\s+\d+\s+R|<x:xmpmeta/i],['/Annots',/\/Annots\s*\[|\/Subtype\s*\/Square|\/Subtype\s*\/Redact/],['/AcroForm',/\/AcroForm\b/]].filter(([,re])=>re.test(corpus)).map(([k])=>k);
+    const ssn=txt.match(/\b(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b/g)||[], em=txt.match(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g)||[];
+    const terms=termsEl.value.split(',').map(s=>s.trim()).filter(s=>s.length>=3), th=[];
+    for(const t of terms){ const tl=t.toLowerCase(),h1=toHex(t),h2=toHex(tl),u16=toU16(t),md=[]; if(lower.includes(tl))md.push('ASCII'); if(h1.length>=6&&(lower.includes(h1)||lower.includes(h2)))md.push('PDF hex'); if(u16.length>=12&&lower.includes(u16))md.push('UTF-16BE hex'); if(md.length)th.push(`Target ending "${t.slice(-3)}" matched (${md.join(' + ')})`); }
+    const crit=th.length>0||ssn.length>0||em.length>0||rev>1, warn=!crit&&(metas.length>0||chars>0);
+    verdict.className='verdict '+(crit?'fail':warn?'warn':'pass');
+    vTitle.textContent=crit?`LEAKS DETECTED in ${name}`:warn?`CAUTION in ${name}`:`CLEAN (${name})`;
+    vSub.textContent=crit?'Hidden text, hex strings, metadata, or prior %%EOF revisions remain recoverable.':'0 text layer, 0 metadata flags, 1 single revision.';
+    vGrid.innerHTML=[['Revisions',rev,rev>1?'bad':'ok'],['Text Chars',chars,chars>0?'bad':'ok'],['Metadata/Annots',metas.length,metas.length>0?'bad':'ok'],['Target Matches',th.length,th.length>0?'bad':'ok'],['Decompressed',infN,'']].map(([k,v,c])=>`<div class="box"><div class="k">${k}</div><div class="v ${c}">${v}</div></div>`).join('');
+    const b=[]; th.forEach(x=>b.push(`<strong>CRITICAL:</strong> ${esc(x)}`)); if(ssn.length)b.push(`<strong>PII:</strong> ${ssn.length} SSN(s) readable`); if(em.length)b.push(`<strong>PII:</strong> ${em.length} email(s) readable`); if(rev>1)b.push(`<strong>REVISIONS:</strong> ${rev} %%EOF trailers found`); if(metas.length)b.push(`<strong>METADATA:</strong> ${metas.map(esc).join(', ')}`); if(!b.length)b.push('All forensic checks passed.');
+    vList.innerHTML=b.map(x=>`<li>${x}</li>`).join('');
+    if(txt.trim()){vPre.style.display='block';vPre.textContent=txt.slice(0,1000);}else vPre.style.display='none';
+  }
+  fileEl.addEventListener('change', async e => { const f=e.target.files[0]; if(f) audit(new Uint8Array(await f.arrayBuffer()), f.name); });
+  termsEl.addEventListener('input', () => { if(lastBytes) audit(lastBytes, lastName); });
+  btnSample.addEventListener('click', () => {
+    termsEl.value='123-45-6789, Marcus Vance';
+    const sample=`%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R /Metadata 6 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Annots [5 0 R] >> endobj\n4 0 obj << /Length 168 >>\nstream\nBT /F1 12 Tf 72 720 Td\n(CONFIDENTIAL SETTLEMENT - Claimant: Marcus Vance) Tj 0 -20 Td\n(SSN: 123-45-6789  Email: marcus.vance@example.com) Tj 0 -20 Td\n<3132332d34352d36373839> Tj\nET\nendstream\nendobj\n5 0 obj << /Type /Annot /Subtype /Square /Rect [70 695 250 712] /IC [0 0 0] >> endobj\n6 0 obj << /Type /Metadata /Subtype /XML /Length 64 >>\nstream\n<x:xmpmeta><dc:creator>Associate Attorney (Draft)</dc:creator></x:xmpmeta>\nendstream\nendobj\n7 0 obj << /Author (Jane Doe Esq.) /Creator (Basic PDF Editor) >> endobj\ntrailer << /Root 1 0 R /Info 7 0 R >>\n%%EOF\ntrailer << /Root 1 0 R /Info 7 0 R >>\n%%EOF\n`;
+    audit(new TextEncoder().encode(sample), 'sample_blackbox_redacted.pdf');
+  });
+})();
+</script>
+</body>
+</html>
