@@ -16,10 +16,11 @@ Two-layer independent verification for finished "redacted" PDFs:
 
 Usage:
   python3 audit_pdf_redaction.py redacted.pdf
+  python3 audit_pdf_redaction.py ./redacted_batch/ --terms-file terms.txt --require-pdftotext --json
   python3 audit_pdf_redaction.py redacted.pdf --term "123-45-6789" --term "Marcus Vance" --require-pdftotext --json
 
 Exit codes:
-  0 = CLEAN / CAUTION (no critical leaks found)
+  0 = CLEAN / CAUTION (no critical leaks found; with --strict, CAUTION exits 1)
   1 = LEAKS DETECTED (term match in raw stream or pdftotext, PII leak, or >1 %%EOF revision)
   2 = Usage / invalid file error (or missing pdftotext when --require-pdftotext is set)
 """
@@ -283,48 +284,117 @@ def audit_pdf_bytes(
     }
 
 
+def collect_pdf_targets(inputs: list[Path]) -> tuple[list[Path], bool]:
+    """Expand file and directory paths into a deterministic list of PDF files."""
+    files: list[Path] = []
+    batch_mode = len(inputs) > 1
+    for p in inputs:
+        if p.is_dir():
+            batch_mode = True
+            found = sorted(
+                (f for f in p.rglob("*") if f.is_file() and f.suffix.lower() == ".pdf"),
+                key=lambda x: str(x),
+            )
+            files.extend(found)
+        elif p.is_file():
+            files.append(p)
+        else:
+            raise FileNotFoundError(f"path not found: {p}")
+    return files, batch_mode
+
+
+def load_terms(cli_terms: list[str], terms_file: Path | None) -> list[str]:
+    terms = list(cli_terms)
+    if terms_file is not None:
+        if not terms_file.is_file():
+            raise FileNotFoundError(f"terms file not found: {terms_file}")
+        for line in terms_file.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if s and not s.startswith("#"):
+                terms.append(s)
+    return terms
+
+
+def print_human_report(pdf_path: Path, report: dict) -> None:
+    print(f"[{report['verdict']}] {pdf_path}")
+    print(f"  PDF Revisions (%%EOF) : {report['revisions_eof_count']}")
+    print(f"  Raw-stream text chars: {report['extracted_text_chars']}")
+    print(f"  Streams decompressed : {report['streams_decompressed']}")
+    print(f"  Metadata/Annot flags : {', '.join(report['metadata_flags']) or 'None'}")
+    print(f"  Raw PII regex hits   : {report['pii_counts']}")
+    if report["term_matches"]:
+        print(f"  Raw term leaks       : {report['term_matches']}")
+    cmap = report["independent_cmap_check"]
+    print(f"  Independent pdftotext: {cmap['status']} (chars={cmap['extracted_chars']}) — {cmap['note']}")
+    if cmap.get("term_matches"):
+        print(f"  pdftotext term leaks : {cmap['term_matches']}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Forensic offline PDF redaction leak checker (MIT).")
-    ap.add_argument("pdf", type=Path, help="Path to the redacted PDF file to inspect")
+    ap.add_argument("pdfs", nargs="+", type=Path, help="One or more PDF files or directories to audit recursively")
     ap.add_argument("--term", action="append", default=[], help="Redacted string to grep (repeatable; checked in ASCII, PDF hex, UTF-16BE hex, and pdftotext)")
+    ap.add_argument("--terms-file", type=Path, default=None, help="Path to newline-separated redacted terms file (avoids exposing sensitive terms in shell history; # comments ignored)")
     ap.add_argument("--require-pdftotext", action="store_true", help="Fail with exit code 2 if Poppler `pdftotext` is unavailable (recommended for CI)")
     ap.add_argument("--no-pdftotext", action="store_true", help="Skip Poppler `pdftotext` CMap check (raw/inflated stream check only)")
+    ap.add_argument("--strict", action="store_true", help="Exit 1 on CAUTION or unverified CMap verdicts as well as LEAKS_DETECTED")
     ap.add_argument("--json", action="store_true", help="Output machine-readable JSON")
     args = ap.parse_args()
 
-    if not args.pdf.is_file():
-        print(f"Error: file not found: {args.pdf}", file=sys.stderr)
-        return 2
-
-    cmap_check = None
-    if not args.no_pdftotext:
-        cmap_check = run_pdftotext_check(args.pdf, args.term)
-        if args.require_pdftotext and cmap_check["status"] in ("unavailable", "error"):
-            print(f"Error: --require-pdftotext failed: {cmap_check['note']}", file=sys.stderr)
-            return 2
-
     try:
-        report = audit_pdf_bytes(args.pdf.read_bytes(), args.term, cmap_check=cmap_check)
-    except Exception as exc:
+        targets, batch_mode = collect_pdf_targets(args.pdfs)
+        terms = load_terms(args.term, args.terms_file)
+    except FileNotFoundError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
+    if not targets:
+        print("Error: no PDF files found in target path(s).", file=sys.stderr)
+        return 2
+
+    reports: list[dict] = []
+    for pdf_path in targets:
+        cmap_check = None
+        if not args.no_pdftotext:
+            cmap_check = run_pdftotext_check(pdf_path, terms)
+            if args.require_pdftotext and cmap_check["status"] in ("unavailable", "error"):
+                print(f"Error: --require-pdftotext failed on {pdf_path}: {cmap_check['note']}", file=sys.stderr)
+                return 2
+        try:
+            report = audit_pdf_bytes(pdf_path.read_bytes(), terms, cmap_check=cmap_check)
+        except Exception as exc:
+            print(f"Error auditing {pdf_path}: {exc}", file=sys.stderr)
+            return 2
+        report_with_file = {"file": str(pdf_path), **report}
+        reports.append(report_with_file)
+
+    any_leak = any(r["critical_leak"] for r in reports)
+    any_strict_fail = any(r["verdict"] != "VERIFIED_CLEAN" for r in reports)
+    exit_code = 1 if (any_leak or (args.strict and any_strict_fail)) else 0
+
     if args.json:
-        print(json.dumps(report, indent=2))
+        if not batch_mode and len(reports) == 1:
+            single = {k: v for k, v in reports[0].items() if k != "file"}
+            print(json.dumps(single, indent=2))
+        else:
+            summary = {
+                "total": len(reports),
+                "verified_clean": sum(1 for r in reports if r["verdict"] == "VERIFIED_CLEAN"),
+                "leaks_detected": sum(1 for r in reports if r["verdict"] == "LEAKS_DETECTED"),
+                "caution": sum(1 for r in reports if r["verdict"] == "CAUTION"),
+                "raw_clean_cmap_unverified": sum(1 for r in reports if r["verdict"] == "RAW_STREAM_CLEAN_CMAP_UNVERIFIED"),
+                "passed": exit_code == 0,
+            }
+            print(json.dumps({"summary": summary, "files": reports}, indent=2))
     else:
-        print(f"[{report['verdict']}] {args.pdf.name}")
-        print(f"  PDF Revisions (%%EOF) : {report['revisions_eof_count']}")
-        print(f"  Raw-stream text chars: {report['extracted_text_chars']}")
-        print(f"  Streams decompressed : {report['streams_decompressed']}")
-        print(f"  Metadata/Annot flags : {', '.join(report['metadata_flags']) or 'None'}")
-        print(f"  Raw PII regex hits   : {report['pii_counts']}")
-        if report["term_matches"]:
-            print(f"  Raw term leaks       : {report['term_matches']}")
-        cmap = report["independent_cmap_check"]
-        print(f"  Independent pdftotext: {cmap['status']} (chars={cmap['extracted_chars']}) — {cmap['note']}")
-        if cmap.get("term_matches"):
-            print(f"  pdftotext term leaks : {cmap['term_matches']}")
-    return 1 if report["critical_leak"] else 0
+        for pdf_path, r in zip(targets, reports):
+            print_human_report(pdf_path, r)
+        if batch_mode:
+            leaks = sum(1 for r in reports if r["critical_leak"])
+            clean = sum(1 for r in reports if r["verdict"] == "VERIFIED_CLEAN")
+            print(f"\nBatch summary: {len(reports)} PDF(s) audited — {clean} VERIFIED_CLEAN, {leaks} LEAKS_DETECTED")
+
+    return exit_code
 
 
 if __name__ == "__main__":

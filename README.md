@@ -22,10 +22,17 @@ No single parser should be trusted alone on high-stakes legal, tax, HIPAA, or FO
 ## Python 3 CLI Usage
 
 ```bash
-# Full two-layer audit (raw/inflated streams + automatic Poppler pdftotext CMap check)
+# Single PDF two-layer audit (raw/inflated streams + automatic Poppler pdftotext CMap check)
 python3 audit_pdf_redaction.py redacted_filing.pdf
 
-# Strict CI mode: require Poppler pdftotext + grep specific redacted strings + JSON output
+# Batch audit an entire folder of redacted PDFs using a private terms file (keeps secrets out of shell history)
+python3 audit_pdf_redaction.py ./redacted_production/ \
+  --terms-file sensitive_terms.txt \
+  --require-pdftotext \
+  --strict \
+  --json
+
+# Strict CI mode on a single file
 python3 audit_pdf_redaction.py redacted_filing.pdf \
   --term "123-45-6789" \
   --term "Marcus Vance" \
@@ -33,11 +40,11 @@ python3 audit_pdf_redaction.py redacted_filing.pdf \
   --json
 ```
 
-Exit codes: `0` = no critical leaks (`VERIFIED_CLEAN`, `RAW_STREAM_CLEAN_CMAP_UNVERIFIED`, or `CAUTION`) · `1` = `LEAKS_DETECTED` (term match in raw stream or `pdftotext`, PII hit, or `>1` `%%EOF` revisions) · `2` = invalid file or missing `pdftotext` under `--require-pdftotext`.
+Exit codes: `0` = no critical leaks (`VERIFIED_CLEAN`, `RAW_STREAM_CLEAN_CMAP_UNVERIFIED`, or `CAUTION`; with `--strict`, only `VERIFIED_CLEAN` exits `0`) · `1` = `LEAKS_DETECTED` (term match in raw stream or `pdftotext`, PII hit, or `>1` `%%EOF` revisions) · `2` = invalid file or missing `pdftotext` under `--require-pdftotext`.
 
 ## Need to Permanently Fix a Leaking PDF Offline?
 
-If this checker flags hidden text, metadata, or multiple `%%EOF` revisions in your document, **[VeilPress](https://lukaslabs.top/veilpress)** (by Lukas Labs) permanently pixel-burns redactions at 150–300 DPI locally in your browser, runs self-hosted offline WASM OCR on scanned PDFs & phone photos, strips Info/XMP/AcroForm/Annots, rebuilds a clean single-`%%EOF` PDF, runs a built-in `pdfjs-dist` CMap-decoded zero-text-layer gate plus raw-stream grep, and generates a SHA-256 Forensic Verification Certificate (free up to 5 pages forever, zero uploads, zero watermarks). See also our [FRCP Rule 5.2 Court Filing Redaction Checklist](https://lukaslabs.top/guides/redact-pdf-for-court-filing-frcp-5-2-metadata-scrub).
+If this checker flags hidden text, metadata, or multiple `%%EOF` revisions in your document, **[VeilPress](https://lukaslabs.top/veilpress)** (by Lukas Labs) permanently pixel-burns redactions at 150–300 DPI locally in your browser, runs self-hosted offline WASM OCR on scanned PDFs & phone photos, supports [Batch Multi-PDF Redaction with a shared term list & ZIP audit log](https://lukaslabs.top/guides/batch-redact-multiple-pdfs-offline-bulk-term-list), strips Info/XMP/AcroForm/Annots, rebuilds a clean single-`%%EOF` PDF, runs a built-in `pdfjs-dist` CMap-decoded zero-text-layer gate plus raw-stream grep, and generates a SHA-256 Forensic Verification Certificate (free up to 5 pages forever, zero uploads, zero watermarks). See also our [FRCP Rule 5.2 Court Filing Redaction Checklist](https://lukaslabs.top/guides/redact-pdf-for-court-filing-frcp-5-2-metadata-scrub).
 
 ## License
 
